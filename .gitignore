@@ -1,0 +1,7 @@
+/py-project_files/
+/r-project_cache/
+/r-project_files/
+.venv
+.posit
+*.ttf
+/renv/

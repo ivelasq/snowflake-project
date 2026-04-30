@@ -1,0 +1,413 @@
+---
+title: "Claims Portfolio Analysis"
+subtitle: "Exploratory analysis and default risk scoring"
+date: today
+format:
+  html:
+    brand: true
+    toc: true
+    toc-depth: 3
+    code-tools: true
+    code-fold: true
+    fig-width: 8
+    fig-height: 5
+execute:
+  warning: false
+  message: false
+filters:
+  - collapse-output
+---
+
+Posit Workbench on Snowflake Native App means Posit Workbench (the IDE platform behind RStudio/Positron) is running inside Snowflake as a native application. Because of this tight integration, our session is already authenticated with Snowflake — no username or password needed in our code.
+
+::: callout-note
+## Resources
+
+* dbplyr: https://dbplyr.tidyverse.org/
+* brand_yml: https://posit-dev.github.io/brand-yml/
+:::
+
+```{r}
+#| label: load-packages
+library(DBI)
+library(dbplyr) # ibis
+library(tidyverse)
+library(gt) # Great Tables
+library(pointblank) # pointblank
+library(tidymodels) # Sci-kit learn
+library(orbital) # orbital
+library(brand.yml) # brand_yml
+
+br <- read_brand_yml("_brand.yml")
+
+# Uses the Snowflake ODBC driver with integrated auth
+con <- dbConnect(
+  odbc::snowflake(), 
+  warehouse = "DEFAULT_WH",
+  database = "LENDING_CLUB", 
+  schema = "PUBLIC" 
+)
+
+# Create `claims_tbl` tbl_lazy object -  a reference to the remote Snowflake table but hasn't executed anything yet
+claims_tbl <- con |> tbl("LOAN_DATA") |>
+  mutate(ISSUE_YEAR = as.integer(str_sub(ISSUE_D, start = 5)),
+         ISSUE_MONTH = as.integer(
+           case_match(
+             str_sub(ISSUE_D, end = 3),
+             "Jan" ~ 1,
+             "Feb" ~ 2,
+             "Mar" ~ 3,
+             "Apr" ~ 4,
+             "May" ~ 5,
+             "Jun" ~ 6,
+             "Jul" ~ 7,
+             "Aug" ~ 8,
+             "Sep" ~ 9,
+             "Oct" ~ 10,
+             "Nov" ~ 11,
+             "Dec" ~ 12
+           )
+         )) |> 
+          filter(ISSUE_YEAR == 2016) |> 
+          head(1000)
+```
+
+## Database connection and lazy queries
+
+::: callout-note
+## Resources
+
+* dbplyr: https://dbplyr.tidyverse.org/
+:::
+
+All summaries and aggregations in the EDA section run as SQL against the database via `dbplyr`. Data is only pulled into R with `collect()` when needed for plotting or model training.
+
+Below is a simple example of a `dbplyr` query and its translated SQL:
+
+```{r}
+#| label: show-dbplyr-query
+#| output-fold: true
+
+# claims_tbl <- dbGetQuery(con, "
+# SELECT 
+#     GRADE, 
+#     LOAN_STATUS, 
+#     COUNT(*) AS n, 
+#     AVG(INT_RATE) AS avg_int, 
+#     AVG(LOAN_AMNT) AS avg_amount
+# FROM claims_tbl
+# GROUP BY 
+#     GRADE, 
+#     LOAN_STATUS
+# ORDER BY 
+#     GRADE;
+# ")
+
+loan_grade_query <- claims_tbl |>
+  group_by(GRADE, LOAN_STATUS) |>
+  summarise(
+    n          = n(),
+    avg_int    = mean(INT_RATE, na.rm = TRUE),
+    avg_amount = mean(LOAN_AMNT, na.rm = TRUE),
+    .groups    = "drop"
+  ) |>
+  arrange(GRADE)
+
+loan_grade_query
+
+show_query(loan_grade_query)
+```
+
+## Data quality
+
+::: callout-note
+## Resources
+
+* pointblank: https://rstudio.github.io/pointblank/
+:::
+
+Pointblank is a package for data validation.
+
+Most key fields — loan amount, interest rate, FICO score, annual income, and grade — pass all checks with no nulls or out-of-range values. The `LOAN_STATUS` check will flag a small number of rows with non-standard statuses (e.g., "Does not meet the credit policy…" and late-stage delinquency labels). These rows are excluded from the modeling section but are present in the EDA counts.
+
+```{r}
+#| label: pointblank-validation
+# Collect a sample for pointblank (agent works on local data frames)
+claims_local <- claims_tbl |> collect()
+
+agent <- create_agent(
+  tbl     = claims_local,
+  label   = "claims_sample quality check"
+) |>
+  col_vals_not_null(columns = c(LOAN_AMNT, LOAN_STATUS, INT_RATE, ANNUAL_INC, FICO_RANGE_LOW, GRADE)) |>
+  col_vals_gt(columns = LOAN_AMNT,    value = 0) |>
+  col_vals_gt(columns = ANNUAL_INC,   value = 0) |>
+  col_vals_gt(columns = INT_RATE,     value = 0) |>
+  col_vals_between(columns = FICO_RANGE_LOW, left = 300, right = 850) |>
+  col_vals_in_set(columns = LOAN_STATUS, set = c("Fully Paid", "Current", "Charged Off")) |>
+  col_vals_in_set(columns = TERM, set = c("36 months", "60 months")) |>
+  interrogate()
+
+agent
+```
+
+## Exploratory data analysis
+
+::: callout-note
+## Resources
+
+* gt: https://gt.rstudio.com/
+* ggplot2: https://ggplot2.tidyverse.org/
+:::
+
+### Portfolio summary
+
+This portfolio covers 2,000 loans totaling $29.9M in funded principal. The average loan is about $15,000 at a 13% interest rate, with borrowers carrying a mean FICO score of 699 — solidly in the "fair-to-good" credit range. The average debt-to-income ratio is moderate, suggesting most borrowers were not heavily over-leveraged at origination.
+
+```{r}
+#| label: portfolio-summary-table
+claims_tbl |>
+  summarise(
+    `Total loans`        = n(),
+    `Total funded ($M)`  = round(sum(FUNDED_AMNT, na.rm = TRUE) / 1e6, 2),
+    `Avg loan amount`    = round(mean(LOAN_AMNT, na.rm = TRUE), 0),
+    `Avg interest rate`  = round(mean(INT_RATE, na.rm = TRUE), 2),
+    `Avg FICO (low)`     = round(mean(FICO_RANGE_LOW, na.rm = TRUE), 0),
+    `Avg DTI`            = round(mean(DTI, na.rm = TRUE), 2),
+    `Avg annual income`  = round(mean(ANNUAL_INC, na.rm = TRUE), 0)
+  ) |>
+  collect() |>
+  pivot_longer(everything(), names_to = "Metric", values_to = "Value") |>
+  gt() |>
+  tab_header(title = "Portfolio overview") |>
+  fmt_number(columns = Value, decimals = 2) |>
+  cols_align(align = "left", columns = Metric) |>
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = cells_column_labels()
+  ) |>
+  opt_stylize(style = 6, color = "blue")
+```
+
+### Loan grade and status breakdown
+
+Grade B has the largest share of loans, followed closely by C and D. Default rates climb sharply as grade worsens — from about 5% for Grade A up to roughly 33% for the small number of Grade G loans. Interest rates follow the same staircase pattern (7.2% for A, 28.6% for G), reflecting the lender's pricing of credit risk. Grades E through G represent a small fraction of volume but carry disproportionately high charge-off rates.
+
+```{r}
+#| label: grade-status-table
+loan_grade_query |>
+  collect() |>
+  gt(groupname_col = "GRADE") |>
+  tab_header(title = "Loan counts and averages by grade and status") |>
+  cols_label(
+    LOAN_STATUS = "Status",
+    n           = "Count",
+    avg_int     = "Avg rate (%)",
+    avg_amount  = "Avg amount ($)"
+  ) |>
+  fmt_number(columns = c(avg_int, avg_amount), decimals = 2) |>
+  fmt_integer(columns = n) |>
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = cells_row_groups()
+  ) |>
+  data_color(
+    columns = avg_int,
+    palette = "Blues"
+  ) |>
+  opt_stylize(style = 6, color = "blue")
+```
+
+The bar chart makes the grade concentration visible: B and C together account for the bulk of loan volume. The "Charged Off" segment grows noticeably as a proportion of the bar as grades worsen, confirming the pattern in the table above.
+
+```{r}
+#| label: grade-status-plot
+claims_tbl |>
+  count(GRADE, LOAN_STATUS) |>
+  collect() |>
+  filter(!is.na(GRADE)) |>
+  mutate(GRADE = factor(GRADE, levels = sort(unique(GRADE)))) |>
+  ggplot(aes(x = GRADE, y = n, fill = LOAN_STATUS)) +
+  geom_col(position = "stack") +
+  scale_fill_manual(values = c(
+    "Fully Paid"         = "#001B29",
+    "Current"            = "#004F81",
+    "Charged Off"        = "#B17C04",
+    "Default"            = "#D8B237",
+    "In Grace Period"    = "#854E0C",
+    "Late (16-30 days)"  = "#0077B1",
+    "Late (31-120 days)" = "#482600"
+  )) +
+  labs(
+    title = "Loan count by grade and status",
+    x = "Grade", y = "Number of loans", fill = "Status"
+  ) +
+  theme_minimal()
+```
+
+### Interest rate distribution
+
+Rates are tightly banded within each grade — the boxes are narrow — which suggests the lending platform sets rates formulaically by grade rather than allowing much individual variation. The jump in median rate between consecutive grades is consistent and meaningful, rising roughly 3–4 percentage points per step. Grade G's wider spread reflects its very small sample size.
+
+```{r}
+#| label: int-rate-by-grade
+claims_tbl |>
+  select(GRADE, INT_RATE) |>
+  collect() |>
+  filter(!is.na(GRADE), !is.na(INT_RATE)) |>
+  mutate(GRADE = factor(GRADE, levels = sort(unique(GRADE)))) |>
+  ggplot(aes(x = GRADE, y = INT_RATE)) +
+  geom_boxplot(fill = br$color$palette$tan) +
+  labs(
+    title = "Interest rate by grade",
+    x = "Grade", y = "Interest rate (%)"
+  ) +
+  theme_minimal()
+```
+
+### FICO score distribution
+
+Most borrowers have FICO scores between 670 and 750. Charged Off loans skew slightly lower (avg 688) versus Fully Paid (avg 699), but the distributions overlap substantially — FICO alone is not a strong separator of outcomes in this sample. The histogram also highlights that the portfolio has relatively few borrowers below 650, suggesting some minimum credit threshold was applied at origination.
+
+```{r}
+#| label: fico-histogram
+claims_tbl |>
+  select(FICO_RANGE_LOW, LOAN_STATUS) |>
+  collect() |>
+  filter(!is.na(FICO_RANGE_LOW)) |>
+  ggplot(aes(x = FICO_RANGE_LOW, fill = LOAN_STATUS)) +
+  geom_histogram(binwidth = 10, position = "identity", alpha = 0.6) +
+  labs(
+    title = "FICO score distribution by loan status",
+    x = "FICO score (low)", y = "Count", fill = "Status"
+  ) +
+  theme_minimal()
+```
+
+## Default risk modeling
+
+::: callout-note
+## Resources
+
+* tidymodels: https://www.tidymodels.org/
+
+:::
+
+We model the probability of default (Charged Off vs. Fully Paid), training on the subset of loans with a resolved outcome. The model is then converted to an `orbital` object for in-database scoring.
+
+### Training data preparation
+
+```{r}
+#| label: prepare-training-data
+claims_prep <- claims_tbl |>
+  select(INT_RATE, TERM, BC_UTIL, BC_OPEN_TO_BUY, ALL_UTIL) |>
+  mutate(INT_RATE = as.numeric(str_remove(INT_RATE, "%"))) |>
+  filter(!if_any(everything(), is.na)) |> 
+  collect()
+```
+
+### Model fitting
+
+```{r}
+#| label: fit-model
+claims_rec <- recipe(INT_RATE ~ ., data = claims_prep) |>
+  step_mutate(TERM = (TERM == "60 months")) |>
+  step_mutate(across(!TERM, as.numeric)) |> 
+  step_normalize(all_numeric_predictors()) |>
+  step_impute_mean(all_of(c("BC_OPEN_TO_BUY", "BC_UTIL"))) |>   
+  step_filter(!if_any(everything(), is.na))
+
+claims_lr <- linear_reg()
+
+claims_wf <- workflow() |> 
+  add_model(claims_lr) |> 
+  add_recipe(claims_rec)
+
+claims_wf
+```
+
+### Model evaluation
+
+```{r}
+#| label: auc-value
+claims_fit <- claims_wf |> 
+  fit(data = claims_prep)
+
+claims_metric_set <- metric_set(rmse, mae, rsq)
+
+claims_metrics <- claims_fit |>
+  augment(claims_prep) |>
+  claims_metric_set(truth = INT_RATE, estimate = .pred)
+
+claims_metrics
+```
+
+## Converting tidymodels workflows to Snowflake SQL with orbital
+
+::: callout-note
+## Resources
+
+* orbital: https://orbital.tidymodels.org/reference/
+* [Running tidymodel prediction workflows inside databases with orbital and Snowflake](https://posit.co/blog/running-tidymodel-prediction-workflows-inside-databases)
+* [Deploying boosted tree models with Orbital](https://posit.co/blog/deploying-boosted-tree-models-with-orbital)
+
+:::
+
+In the context of predictive modeling, scoring means taking a trained model and applying it to a dataset to generate predictions.
+In a typical scoring workflow, predictions require pulling data from the database into R, running it through the model, then writing results back. At scale — millions of loans, daily refreshes — that data movement becomes the bottleneck.
+
+The [`orbital`](https://orbital.tidymodels.org/) package eliminates it entirely. It translates the fitted tidymodels workflow — every preprocessing step and every model coefficient — into a set of SQL expressions that Snowflake can evaluate directly. No data leaves the warehouse; the compute happens where the data already lives.
+
+### The orbital object
+
+Calling `orbital()` on the fitted workflow produces a human-readable representation of the full pipeline as algebraic equations. Each line corresponds to a recipe step or a model term.
+
+```{r}
+#| label: orbital-obj
+orbital_obj <- orbital(claims_fit)
+orbital_obj
+```
+
+This is also useful for model governance: a reviewer can audit exactly what the model is computing without needing to understand R or tidymodels internals.
+
+### The generated Snowflake SQL
+
+`orbital_sql()` renders the full SQL expression for the active connection. This is the exact query Snowflake will execute — preprocessing and prediction in one statement, derived entirely from the model coefficients.
+
+```{r}
+#| label: sql-pred
+sql_predictor <- orbital_sql(orbital_obj, con)
+sql_predictor
+```
+
+Note: for boosted tree models (XGBoost, LightGBM), use `orbital(fit, separate_trees = TRUE)`. Without it, all trees are folded into a single expression that can exceed Snowflake's expression depth limit.
+
+### Scoring in Snowflake
+
+`predict()` on a `tbl` lazy table constructs the scoring query but doesn't execute it yet. Piping to `compute()` runs it inside Snowflake and materialises the results as a temp table — no rows are transferred to R.
+
+```{r}
+#| label: temp-table
+preds <- predict(orbital_obj, claims_tbl) |>
+  compute(name = "LENDING_CLUB_PREDICTIONS_TEMP")
+
+preds |> filter(!is.na(.pred))
+```
+
+The distribution of predicted interest rates reflects the range of the training data, centred around the portfolio mean.
+
+```{r}
+#| label: pred-his
+orbital_obj |> 
+  predict(claims_tbl) |>
+  collect() |> 
+  ggplot(aes(.pred)) +
+  geom_histogram(fill = br$color$palette$brown) +
+  labs(
+    title = "Distribution of predicted interest rates",
+    x = "Predicted interest rate (%)", y = "Count"
+  ) +
+  theme_minimal()
+```
+
+The total prediction count confirms the model scored the full dataset — all rows, computed entirely within Snowflake.

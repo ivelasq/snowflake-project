@@ -1,0 +1,30 @@
+meta:
+  name: Test Brand
+
+color:
+  palette:
+    teal:   "#1A7B99"
+    brown:  "#35210D"
+    tan:    "#936845"
+    white:  "#FFFFFF"
+  background: white
+  foreground: brown
+  primary:    tan
+  secondary:  teal
+
+typography:
+  fonts:
+    - family: Amplitude
+      source: file
+      files:
+        - path: Amplitude-Regular Regular.ttf
+    - family:  Playfair Display 
+      source: google
+  base:
+    family: Amplitude
+    size: 1rem
+    line-height: 1.5
+  headings:
+    family:  Playfair Display
+    color: primary
+  monospace: monospace

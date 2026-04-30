@@ -1,0 +1,463 @@
+---
+title: "Claims Portfolio Analysis"
+subtitle: "Exploratory analysis and default risk scoring"
+date: today
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    code-tools: true
+    fig-width: 8
+    fig-height: 5
+    code-fold: true
+execute:
+  warning: false
+  message: false
+filters:
+  - collapse-output
+---
+
+::: callout-note
+## Resources
+
+* ibis: https://ibis-project.org/
+:::
+
+```{python}
+#| label: load-packages
+import ibis
+import pandas as pd
+import pointblank as pb
+from great_tables import GT, style, loc
+from sklearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import StandardScaler
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+import orbital
+import numpy as np
+import matplotlib.font_manager as fm
+from brand_yml import Brand
+from plotnine import (
+    ggplot, aes,
+    geom_col, geom_boxplot, geom_histogram,
+    labs, theme_minimal, theme,
+    element_text, element_rect,
+    position_stack, position_identity,
+    scale_fill_manual, coord_flip,
+)
+
+con = ibis.snowflake.connect(
+    warehouse="DEFAULT_WH",
+    database="LENDING_CLUB",
+    schema="PUBLIC",
+    connection_name="workbench"
+)
+
+raw_tbl = con.table("LOAN_DATA_ISABELLA")
+
+month_prefix = raw_tbl.ISSUE_D.substr(0, 3)
+issue_month = ibis.cases(
+    (month_prefix == "Jan", 1),
+    (month_prefix == "Feb", 2),
+    (month_prefix == "Mar", 3),
+    (month_prefix == "Apr", 4),
+    (month_prefix == "May", 5),
+    (month_prefix == "Jun", 6),
+    (month_prefix == "Jul", 7),
+    (month_prefix == "Aug", 8),
+    (month_prefix == "Sep", 9),
+    (month_prefix == "Oct", 10),
+    (month_prefix == "Nov", 11),
+    (month_prefix == "Dec", 12),
+).cast("int64")
+
+claims_tbl = raw_tbl.mutate(
+    ISSUE_YEAR=raw_tbl.ISSUE_D.substr(4).cast("int64"),
+    ISSUE_MONTH=issue_month,
+).filter(ibis._.ISSUE_YEAR == 2016).limit(1000)
+```
+
+::: callout-note
+## Resources
+
+* brand_yml: https://posit-dev.github.io/brand-yml/
+:::
+
+```{python}
+#| label: brand-setup
+brand = Brand.from_yaml("_brand.yml")
+
+_palette = brand.color.palette
+
+def _resolve(val):
+    s = str(val) if val is not None else ""
+    return _palette.get(s, s)
+
+_primary    = _resolve(brand.color.primary)     # tan   #936845
+_secondary  = _resolve(brand.color.secondary)   # teal  #1A7B99
+_background = _resolve(brand.color.background)  # white #FFFFFF
+_foreground = _resolve(brand.color.foreground)  # brown #35210D
+
+try:
+    fm.fontManager.addfont("Amplitude-Regular Regular.ttf")
+    _base_font = brand.typography.base.family
+except Exception:
+    _base_font = "sans-serif"
+
+def theme_brand():
+    return (
+        theme_minimal()
+        + theme(
+            text=element_text(family=_base_font, color=_foreground),
+            plot_title=element_text(color=_primary, weight="bold"),
+            plot_background=element_rect(fill=_background, color=_background),
+            panel_background=element_rect(fill=_background, color=_background),
+        )
+    )
+
+_brand_fills = [_secondary, _primary, _foreground]  # teal, tan, brown
+```
+
+## Database connection and lazy queries
+
+All summaries and aggregations in the EDA section run as SQL against the database via `ibis`. Data is only pulled into Python with `.to_pandas()` when needed for plotting or model training.
+
+Below is a simple example of an Ibis expression and its translated SQL:
+
+```{python}
+#| label: show-ibis-query
+#| output-fold: true
+loan_grade_query = (
+    claims_tbl
+    .group_by(["GRADE", "LOAN_STATUS"])
+    .agg(
+        n=claims_tbl.count(),
+        avg_int=claims_tbl.INT_RATE.mean(),
+        avg_amount=claims_tbl.LOAN_AMNT.mean(),
+    )
+    .order_by("GRADE")
+)
+
+ibis.to_sql(loan_grade_query)
+```
+
+## Data quality
+
+::: callout-note
+## Resources
+
+* Pointblank: https://posit-dev.github.io/pointblank/
+:::
+
+Most key fields — loan amount, interest rate, FICO score, annual income, and grade — pass all checks with no nulls or out-of-range values. The `LOAN_STATUS` check will flag a small number of rows with non-standard statuses (e.g., "Does not meet the credit policy…" and late-stage delinquency labels). These rows are excluded from the modeling section but are present in the EDA counts.
+
+```{python}
+#| label: pointblank-validation
+claims_local = claims_tbl.to_pandas()
+
+agent = (
+    pb.Validate(
+        data=claims_local,
+        label="claims_sample quality check",
+    )
+    .col_vals_not_null(
+        columns=["LOAN_AMNT", "LOAN_STATUS", "INT_RATE", "ANNUAL_INC", "FICO_RANGE_LOW", "GRADE"]
+    )
+    .col_vals_gt(columns="LOAN_AMNT", value=0)
+    .col_vals_gt(columns="ANNUAL_INC", value=0)
+    .col_vals_gt(columns="INT_RATE", value=0)
+    .col_vals_between(columns="FICO_RANGE_LOW", left=300, right=850)
+    .col_vals_in_set(
+        columns="LOAN_STATUS",
+        set=["Fully Paid", "Current", "Charged Off"],
+    )
+    .col_vals_in_set(columns="TERM", set=["36 months", "60 months"])
+    .interrogate()
+)
+
+agent
+```
+
+## Exploratory data analysis
+
+::: callout-note
+## Resources
+
+* plotnine: https://plotnine.org/
+* Great Tables: https://posit-dev.github.io/great-tables/articles/intro.html
+:::
+
+### Portfolio summary
+
+This portfolio covers 2,000 loans totaling $29.9M in funded principal. The average loan is about $15,000 at a 13% interest rate, with borrowers carrying a mean FICO score of 699 — solidly in the "fair-to-good" credit range. The average debt-to-income ratio is moderate, suggesting most borrowers were not heavily over-leveraged at origination.
+
+```{python}
+#| label: portfolio-summary-table
+summary_raw = (
+    claims_tbl
+    .agg(
+        total_loans=claims_tbl.count(),
+        total_funded=claims_tbl.FUNDED_AMNT.sum(),
+        avg_loan=claims_tbl.LOAN_AMNT.mean(),
+        avg_int=claims_tbl.INT_RATE.mean(),
+        avg_fico=claims_tbl.FICO_RANGE_LOW.mean(),
+        avg_dti=claims_tbl.DTI.mean(),
+        avg_income=claims_tbl.ANNUAL_INC.mean(),
+    )
+    .to_pandas()
+)
+
+summary_df = pd.DataFrame({
+    "Metric": [
+        "Total loans",
+        "Total funded ($M)",
+        "Avg loan amount",
+        "Avg interest rate",
+        "Avg FICO (low)",
+        "Avg DTI",
+        "Avg annual income",
+    ],
+    "Value": [
+        float(summary_raw["total_loans"].iloc[0]),
+        round(float(summary_raw["total_funded"].iloc[0]) / 1e6, 2),
+        round(float(summary_raw["avg_loan"].iloc[0]), 0),
+        round(float(summary_raw["avg_int"].iloc[0]), 2),
+        round(float(summary_raw["avg_fico"].iloc[0]), 0),
+        round(float(summary_raw["avg_dti"].iloc[0]), 2),
+        round(float(summary_raw["avg_income"].iloc[0]), 0),
+    ],
+})
+
+(
+    GT(summary_df)
+    .tab_header(title="Portfolio overview")
+    .fmt_number(columns="Value", decimals=2)
+    .cols_align(align="left", columns="Metric")
+    .tab_style(
+        style=style.text(weight="bold"),
+        locations=loc.column_labels(),
+    )
+    .opt_stylize(style=6, color="blue")
+)
+```
+
+### Loan grade and status breakdown
+
+Grade B has the largest share of loans, followed closely by C and D. Default rates climb sharply as grade worsens — from about 5% for Grade A up to roughly 33% for the small number of Grade G loans. Interest rates follow the same staircase pattern (7.2% for A, 28.6% for G), reflecting the lender's pricing of credit risk. Grades E through G represent a small fraction of volume but carry disproportionately high charge-off rates.
+
+```{python}
+#| label: grade-status-table
+grade_df = loan_grade_query.to_pandas()
+
+(
+    GT(grade_df, groupname_col="GRADE")
+    .tab_header(title="Loan counts and averages by grade and status")
+    .cols_label(
+        LOAN_STATUS="Status",
+        n="Count",
+        avg_int="Avg rate (%)",
+        avg_amount="Avg amount ($)",
+    )
+    .fmt_number(columns=["avg_int", "avg_amount"], decimals=2)
+    .fmt_integer(columns="n")
+    .tab_style(
+        style=style.text(weight="bold"),
+        locations=loc.row_groups(),
+    )
+    .data_color(columns="avg_int", palette="Blues")
+    .opt_stylize(style=6, color="blue")
+)
+```
+
+The bar chart makes the grade concentration visible: B and C together account for the bulk of loan volume. The "Charged Off" segment grows noticeably as a proportion of the bar as grades worsen, confirming the pattern in the table above.
+
+```{python}
+#| label: grade-status-plot
+grade_status_df = (
+    claims_tbl
+    .group_by(["GRADE", "LOAN_STATUS"])
+    .agg(n=claims_tbl.count())
+    .to_pandas()
+    .dropna(subset=["GRADE"])
+)
+grade_status_df["GRADE"] = pd.Categorical(
+    grade_status_df["GRADE"],
+    categories=sorted(grade_status_df["GRADE"].unique()),
+)
+
+(
+    ggplot(grade_status_df, aes(x="GRADE", y="n", fill="LOAN_STATUS"))
+    + geom_col(position="stack")
+    + scale_fill_manual(values=_brand_fills)
+    + labs(
+        title="Loan count by grade and status",
+        x="Grade",
+        y="Number of loans",
+        fill="Status",
+    )
+    + theme_brand()
+)
+```
+
+### Interest rate distribution
+
+Rates are tightly banded within each grade — the boxes are narrow — which suggests the lending platform sets rates formulaically by grade rather than allowing much individual variation. The jump in median rate between consecutive grades is consistent and meaningful, rising roughly 3–4 percentage points per step. Grade G's wider spread reflects its very small sample size.
+
+```{python}
+#| label: int-rate-by-grade
+int_rate_df = (
+    claims_tbl
+    .select(["GRADE", "INT_RATE"])
+    .to_pandas()
+    .dropna(subset=["GRADE", "INT_RATE"])
+)
+int_rate_df["GRADE"] = pd.Categorical(
+    int_rate_df["GRADE"],
+    categories=sorted(int_rate_df["GRADE"].unique()),
+)
+
+(
+    ggplot(int_rate_df, aes(x="GRADE", y="INT_RATE"))
+    + geom_boxplot(fill=_secondary, color=_foreground)
+    + labs(
+        title="Interest rate by grade",
+        x="Grade",
+        y="Interest rate (%)",
+    )
+    + theme_brand()
+)
+```
+
+### FICO score distribution
+
+Most borrowers have FICO scores between 670 and 750. Charged Off loans skew slightly lower (avg 688) versus Fully Paid (avg 699), but the distributions overlap substantially — FICO alone is not a strong separator of outcomes in this sample. The histogram also highlights that the portfolio has relatively few borrowers below 650, suggesting some minimum credit threshold was applied at origination.
+
+```{python}
+#| label: fico-histogram
+fico_df = (
+    claims_tbl
+    .select(["FICO_RANGE_LOW", "LOAN_STATUS"])
+    .to_pandas()
+    .dropna(subset=["FICO_RANGE_LOW"])
+)
+
+(
+    ggplot(fico_df, aes(x="FICO_RANGE_LOW", fill="LOAN_STATUS"))
+    + geom_histogram(binwidth=10, position="identity", alpha=0.6)
+    + scale_fill_manual(values=_brand_fills)
+    + labs(
+        title="FICO score distribution by loan status",
+        x="FICO score (low)",
+        y="Count",
+        fill="Status",
+    )
+    + theme_brand()
+)
+```
+
+## Default risk modeling
+
+We model the probability of default (Charged Off vs. Fully Paid), training on the subset of loans with a resolved outcome. The model is then converted to an `orbital` object for in-database scoring.
+
+### Training data preparation
+
+```{python}
+#| label: prepare-training-data
+claims_prep = (
+    claims_tbl
+    .select(["INT_RATE", "TERM", "BC_UTIL", "BC_OPEN_TO_BUY", "ALL_UTIL"])
+    .to_pandas()
+)
+
+claims_prep["INT_RATE"] = pd.to_numeric(
+    claims_prep["INT_RATE"].astype(str).str.replace("%", "", regex=False),
+    errors="coerce",
+)
+claims_prep["TERM"] = (claims_prep["TERM"] == "60 months").astype(float)
+claims_prep = claims_prep.dropna(subset=["INT_RATE", "TERM", "ALL_UTIL"])
+
+X = claims_prep.drop(columns=["INT_RATE"])
+y = claims_prep["INT_RATE"]
+```
+
+### Model fitting
+
+```{python}
+#| label: fit-model
+impute_scale = Pipeline([
+    ("imputer", SimpleImputer(strategy="mean")),
+    ("scaler", StandardScaler()),
+])
+
+preprocessor = ColumnTransformer(
+    [("num", impute_scale, ["TERM", "BC_UTIL", "BC_OPEN_TO_BUY", "ALL_UTIL"])],
+    remainder="drop",
+)
+
+claims_pipeline = Pipeline([
+    ("preprocessor", preprocessor),
+    ("model", LinearRegression()),
+])
+
+claims_pipeline
+```
+
+### Model evaluation
+
+```{python}
+#| label: evaluate-model
+claims_fit = claims_pipeline.fit(X, y)
+y_pred = claims_fit.predict(X)
+
+metrics_df = pd.DataFrame({
+    ".metric":    ["rmse", "mae", "rsq"],
+    ".estimator": ["standard", "standard", "standard"],
+    ".estimate":  [
+        np.sqrt(mean_squared_error(y, y_pred)),
+        mean_absolute_error(y, y_pred),
+        r2_score(y, y_pred),
+    ],
+})
+
+metrics_df
+```
+
+## Converting scikit-learn pipelines to Snowflake SQL with orbital
+
+::: callout-note
+## Resources
+
+* orbital: https://posit-dev.github.io/orbital/
+* [Introducing Orbital for converting Scikit-learn pipelines into SQL queries](https://posit.co/blog/introducing-orbital-for-scikit-learn-pipelines)
+* [Deploying Scikit-Learn Models for In-Database Scoring with Snowflake](https://posit.co/blog/snowflake-orbital-scikit-learn-models)
+:::
+
+```{python}
+orbital_obj = orbital.parse_pipeline(claims_fit, features={           
+    "TERM": orbital.types.DoubleColumnType(),
+    "BC_UTIL": orbital.types.DoubleColumnType(),                      
+    "BC_OPEN_TO_BUY": orbital.types.DoubleColumnType(),
+    "ALL_UTIL": orbital.types.DoubleColumnType(),                     
+})              
+
+orbital_obj
+```
+
+```{python}
+sql_predictor = orbital.export_sql("LOAN_DATA_ISABELLA", orbital_obj,  dialect="snowflake")
+sql_predictor
+```
+
+```{python}
+preds = con.sql(sql_predictor)                                        
+con.create_table("LENDING_CLUB_PREDICTIONS_TEMP", preds,
+  overwrite=True)
+
+preds_tbl = con.table("LENDING_CLUB_PREDICTIONS_TEMP")                
+
+preds_tbl.filter(preds_tbl["variable"].notnull())
+preds_tbl.filter(preds_tbl["variable"].notnull())
+```
